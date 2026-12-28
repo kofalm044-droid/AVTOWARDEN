@@ -3,11 +3,11 @@ plugins {
     id 'maven-publish'
 }
 
-version = project.mod_version
-group = project.maven_group
+version = project.findProperty('mod_version') ?: '1.0.0'
+group = project.findProperty('maven_group') ?: 'com.example'
 
 base {
-    archivesName = project.archives_base_name
+    archivesName = project.findProperty('archives_base_name') ?: 'examplemod'
 }
 
 loom {
@@ -25,10 +25,10 @@ repositories {
 }
 
 dependencies {
-    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    minecraft "com.mojang:minecraft:${project.findProperty('minecraft_version') ?: '1.21.11'}"
     mappings loom.officialMojangMappings()
-    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
-    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+    modImplementation "net.fabricmc:fabric-loader:${project.findProperty('loader_version') ?: '0.18.4'}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.findProperty('fabric_version') ?: '0.141.3+1.21.11'}"
 }
 
 processResources {
@@ -52,8 +52,4 @@ java {
 
 jar {
     inputs.property "archivesName", project.base.archivesName
-
-    from("LICENSE") {
-        rename { "${it}_${inputs.properties.archivesName}"}
-    }
 }
