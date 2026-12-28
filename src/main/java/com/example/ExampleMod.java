@@ -194,7 +194,11 @@ public class ExampleMod implements ClientModInitializer {
         if (distSq > 3.2 * 3.2) {
             state = State.MOVE_TO_CHEST;
             facePos(player, center);
-            setForward(client, true);
+            boolean canSprint = canSprint(player);
+            setMovement(client, true, canSprint);
+            if (canSprint) {
+                player.setSprinting(true);
+            }
 
             if (player.position().distanceToSqr(lastPos) < 0.04) {
                 stuckTicks++;
@@ -225,6 +229,16 @@ public class ExampleMod implements ClientModInitializer {
             state = State.WAIT_PVP;
             toast(client, "Сундук открыт, ждём 30с PvP");
         }
+    }
+
+    private static boolean canSprint(Player player) {
+        if (player.isCrouching() || player.isUsingItem() || player.isInWater() || player.horizontalCollision) {
+            return false;
+        }
+        if (player instanceof LocalPlayer localPlayer) {
+            return localPlayer.getFoodData().getFoodLevel() > 6 || localPlayer.getAbilities().mayfly;
+        }
+        return true;
     }
 
     private static int pickBestChestIndex(Minecraft client, Player player) {
@@ -326,14 +340,21 @@ public class ExampleMod implements ClientModInitializer {
         player.setXRot(pitch);
     }
 
-    private static void setForward(Minecraft client, boolean down) {
-        if (client.options != null && client.options.keyUp != null) {
-            client.options.keyUp.setDown(down);
+    private static void setMovement(Minecraft client, boolean forward, boolean sprint) {
+        if (client.options == null) return;
+        if (client.options.keyUp != null) {
+            client.options.keyUp.setDown(forward);
+        }
+        if (client.options.keySprint != null) {
+            client.options.keySprint.setDown(sprint);
         }
     }
 
     private static void stopMovement(Minecraft client) {
-        setForward(client, false);
+        setMovement(client, false, false);
+        if (client != null && client.player != null && client.player.isSprinting()) {
+            client.player.setSprinting(false);
+        }
     }
 
     private static void toast(Minecraft client, String msg) {
