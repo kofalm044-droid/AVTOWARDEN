@@ -33,7 +33,12 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -47,6 +52,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -63,8 +69,10 @@ public class ExampleMod implements ClientModInitializer {
 
     private static final Pattern TIMER_MMSS = Pattern.compile("\\b(\\d{1,2}):(\\d{2})\\b");
     private static final Pattern TIMER_SEC = Pattern.compile("\\b(\\d{1,3})\\s*(?:с|сек|s|sec)\\b", Pattern.CASE_INSENSITIVE);
+    private static final int VISION_PORT = 25991;
 
     private static boolean initialized;
+    private static boolean visionServerStarted;
 
     private static KeyMapping toggleKey;
     private static KeyMapping addChestKey;
@@ -90,6 +98,7 @@ public class ExampleMod implements ClientModInitializer {
     private static int unstuckTicks;
     private static int strafeSide = 1;
     private static int progressTicks;
+    private static int visionSkipStrikes;
     private static double bestDistToTargetSq = Double.MAX_VALUE;
     private static int pathRecalcCooldown;
     private static Vec3 lastPos = Vec3.ZERO;
@@ -101,6 +110,7 @@ public class ExampleMod implements ClientModInitializer {
     private static final Set<BlockPos> lootedThisCycle = new HashSet<>();
     private static final Set<BlockPos> unreachableThisCycle = new HashSet<>();
     private static final List<BlockPos> currentPath = new ArrayList<>();
+    private static final ConcurrentLinkedQueue<String> visionSignals = new ConcurrentLinkedQueue<>();
 
     @Override
     public void onInitializeClient() {
@@ -110,6 +120,7 @@ public class ExampleMod implements ClientModInitializer {
         initialized = true;
 
         loadConfig();
+        startVisionListener();
 
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
                 "key.wardenbot.toggle", InputConstants.Type.KEYSYM,
@@ -145,6 +156,8 @@ public class ExampleMod implements ClientModInitializer {
             releaseBotMovement(client);
             return;
         }
+
+        pollVisionSignals(client);
 
         if (isJustPressed(addChestKey, 1)) {
             BlockPos pos = findNearestChestOrFallback(client, client.player.blockPosition());
@@ -185,6 +198,52 @@ public class ExampleMod implements ClientModInitializer {
         tickBot(client, client.player);
     }
 
+    private static void startVisionListener() {
+        if (visionServerStarted) return;
+        visionServerStarted = true;
+
+        Thread t = new Thread(() -> {
+            try (ServerSocket server = new ServerSocket(VISION_PORT, 16, InetAddress.getByName("127.0.0.1"))) {
+                while (true) {
+                    try (Socket client = server.accept();
+                         BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line = reader.readLine();
+                        if (line != null && !line.isBlank()) {
+                            visionSignals.add(line.trim().toUpperCase(Locale.ROOT));
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }, "WardenBot-VisionListener");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void pollVisionSignals(Minecraft client) {
+        String signal;
+        while ((signal = visionSignals.poll()) != null) {
+            if (!enabled || client.player == null) continue;
+            if (state != State.MOVE_TO_CHEST && state != State.MOVE_TO_SAFE_ZONE) continue;
+
+            if ("STUCK".equals(signal) || "WALL".equals(signal)) {
+                unstuckTicks = Math.max(unstuckTicks, 10);
+                strafeSide = -strafeSide;
+                currentPath.clear();
+                pathRecalcCooldown = 0;
+                visionSkipStrikes++;
+                logChat(client, "Vision " + signal + " -> откат и пересчёт пути");
+
+                if (state == State.MOVE_TO_CHEST && activeChestTarget != null && visionSkipStrikes >= 3) {
+                    unreachableThisCycle.add(activeChestTarget);
+                    logChat(client, "Vision: пропускаю " + activeChestTarget.toShortString());
+                    resetTargetState();
+                }
+            }
+        }
+    }
+
     private static void resetTargetState() {
         currentPath.clear();
         activeChestTarget = null;
@@ -192,6 +251,7 @@ public class ExampleMod implements ClientModInitializer {
         stuckTicks = 0;
         unstuckTicks = 0;
         progressTicks = 0;
+        visionSkipStrikes = 0;
         bestDistToTargetSq = Double.MAX_VALUE;
         pathRecalcCooldown = 0;
     }
@@ -333,7 +393,7 @@ public class ExampleMod implements ClientModInitializer {
                 progressTicks++;
             }
 
-            if (progressTicks > 180) {
+            if (progressTicks > 240) {
                 unreachableThisCycle.add(target);
                 logChat(client, "Не могу подойти к " + target.toShortString() + ", пропускаю");
                 resetTargetState();
@@ -482,13 +542,13 @@ public class ExampleMod implements ClientModInitializer {
         if (currentPath.isEmpty() || pathRecalcCooldown <= 0) {
             currentPath.clear();
             currentPath.addAll(computeAStar(client, start, goal));
-            pathRecalcCooldown = 30;
+            pathRecalcCooldown = 26;
         }
 
         while (!currentPath.isEmpty()) {
             BlockPos node = currentPath.get(0);
             Vec3 nodeCenter = Vec3.atCenterOf(node);
-            if (player.position().distanceTo(nodeCenter) < 1.5 && Math.abs(player.getY() - node.getY()) < 1.6) {
+            if (player.position().distanceTo(nodeCenter) < 1.45 && Math.abs(player.getY() - node.getY()) < 1.4) {
                 currentPath.remove(0);
             } else {
                 break;
@@ -496,26 +556,32 @@ public class ExampleMod implements ClientModInitializer {
         }
 
         Vec3 targetVec = currentPath.isEmpty() ? Vec3.atCenterOf(goal) : Vec3.atCenterOf(currentPath.get(0));
+        boolean climbing = isNearClimbable(client, player);
+        double dyToTarget = targetVec.y - player.getY();
+
         Vec3 diff = targetVec.subtract(player.position());
         Vec3 horizDir = new Vec3(diff.x, 0, diff.z);
         if (horizDir.lengthSqr() > 1.0e-4) {
             Vec3 dir = horizDir.normalize();
-            Vec3 aimPoint = player.getEyePosition(1.0F).add(dir.scale(3.0));
+            double aimY = climbing && dyToTarget > 0.15 ? 1.8 : 0.0;
+            Vec3 aimPoint = player.getEyePosition(1.0F).add(dir.scale(3.0)).add(0, aimY, 0);
             facePosSmooth(player, aimPoint, 24.0F);
         }
 
-        boolean canSprint = canSprint(player);
+        boolean canSprint = !climbing && canSprint(player);
         setBotMovement(client, true, canSprint);
 
-        boolean needJump = (targetVec.y - player.getY() > 0.55) || player.onClimbable() || player.horizontalCollision;
+        boolean needJump = (climbing && dyToTarget > 0.1)
+                || (dyToTarget > 0.55)
+                || player.horizontalCollision;
         if (client.options != null && client.options.keyJump != null) {
             client.options.keyJump.setDown(needJump);
         }
 
         if (player.position().distanceToSqr(lastPos) < 0.04) {
             stuckTicks++;
-            if (stuckTicks >= 18) {
-                unstuckTicks = 8;
+            if (stuckTicks >= 20) {
+                unstuckTicks = 7;
                 strafeSide = -strafeSide;
                 currentPath.clear();
                 pathRecalcCooldown = 0;
@@ -539,11 +605,36 @@ public class ExampleMod implements ClientModInitializer {
         }
     }
 
+    private static boolean isNearClimbable(Minecraft client, Player player) {
+        if (player.onClimbable()) return true;
+        BlockPos p = player.blockPosition();
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    if (isClimbableBlock(client.level.getBlockState(p.offset(dx, dy, dz)))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isClimbableBlock(BlockState st) {
+        return st.is(Blocks.LADDER)
+                || st.is(Blocks.VINE)
+                || st.is(Blocks.SCAFFOLDING)
+                || st.is(Blocks.TWISTING_VINES)
+                || st.is(Blocks.WEEPING_VINES)
+                || st.is(Blocks.CAVE_VINES)
+                || st.is(Blocks.CAVE_VINES_PLANT);
+    }
+
     private static List<BlockPos> computeAStar(Minecraft client, BlockPos start, BlockPos goal) {
         if (client.level == null) return Collections.emptyList();
-        final int maxNodes = 350;
-        final int maxRangeXZ = 20;
-        final int maxRangeY = 12;
+        final int maxNodes = 450;
+        final int maxRangeXZ = 22;
+        final int maxRangeY = 16;
 
         record Node(BlockPos pos, int g, int f) {}
 
@@ -579,6 +670,20 @@ public class ExampleMod implements ClientModInitializer {
                 return reconstruct(cameFrom, cur);
             }
 
+            if (isClimbableBlock(client.level.getBlockState(cur)) || isClimbableBlock(client.level.getBlockState(cur.above()))) {
+                for (int dy : new int[]{-1, 1}) {
+                    BlockPos up = cur.above(dy);
+                    if (!closed.contains(up) && isWalkable(client, up)) {
+                        int tentativeG = gScore.getOrDefault(cur, Integer.MAX_VALUE) + 6;
+                        if (tentativeG < gScore.getOrDefault(up, Integer.MAX_VALUE)) {
+                            cameFrom.put(up, cur);
+                            gScore.put(up, tentativeG);
+                            open.add(new Node(up, tentativeG, tentativeG + heuristic(up, goal)));
+                        }
+                    }
+                }
+            }
+
             for (int[] d : dirs) {
                 boolean diag = d[0] != 0 && d[1] != 0;
                 for (int dy = -2; dy <= 2; dy++) {
@@ -596,7 +701,8 @@ public class ExampleMod implements ClientModInitializer {
                     }
                     if (!isWalkable(client, next)) continue;
 
-                    int stepCost = (diag ? 14 : 10) + (dy != 0 ? 5 : 0);
+                    boolean usesLadder = isClimbableBlock(client.level.getBlockState(next));
+                    int stepCost = (diag ? 14 : 10) + (dy != 0 ? (usesLadder ? 1 : 6) : 0);
                     int tentativeG = gScore.getOrDefault(cur, Integer.MAX_VALUE) + stepCost;
                     if (tentativeG < gScore.getOrDefault(next, Integer.MAX_VALUE)) {
                         cameFrom.put(next, cur);
@@ -622,14 +728,13 @@ public class ExampleMod implements ClientModInitializer {
         BlockState head = client.level.getBlockState(feet.above());
 
         if (at.is(Blocks.LAVA) || head.is(Blocks.LAVA) || below.is(Blocks.LAVA)) return false;
-        boolean passable = !at.blocksMotion() && !head.blocksMotion();
+        boolean passable = (!at.blocksMotion() || isClimbableBlock(at)) && !head.blocksMotion();
         boolean supported = below.blocksMotion()
                 || below.getBlock() instanceof SlabBlock
                 || below.getBlock() instanceof StairBlock
                 || below.getBlock() instanceof TrapDoorBlock
-                || at.is(Blocks.LADDER)
-                || at.is(Blocks.VINE)
-                || at.is(Blocks.SCAFFOLDING);
+                || isClimbableBlock(at)
+                || isClimbableBlock(below);
         return passable && supported;
     }
 
