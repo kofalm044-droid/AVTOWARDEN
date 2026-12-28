@@ -8,9 +8,6 @@
   "license": "MIT",
   "environment": "client",
   "entrypoints": {
-    "main": [
-      "com.example.ExampleMod"
-    ],
     "client": [
       "com.example.ExampleMod"
     ]
