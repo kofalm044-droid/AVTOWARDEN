@@ -33,6 +33,7 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -660,13 +661,13 @@ public class ExampleMod implements ClientModInitializer {
 
     private static Integer readStandTimerSeconds(Minecraft client, BlockPos pos) {
         if (client.level == null) return null;
-        AABB box = new AABB(pos).inflate(2.5, 4.0, 2.5);
-        List<ArmorStand> stands = client.level.getEntitiesOfClass(ArmorStand.class, box);
+        AABB box = new AABB(pos).inflate(4.5, 6.0, 4.5);
+        List<Entity> entities = client.level.getEntitiesOfClass(Entity.class, box);
         Integer best = null;
-        for (ArmorStand stand : stands) {
-            Component custom = stand.getCustomName();
-            if (custom == null) continue;
-            Integer parsed = parseTimerSeconds(custom.getString());
+        for (Entity e : entities) {
+            String text = extractEntityText(e);
+            if (text == null || text.isBlank()) continue;
+            Integer parsed = parseTimerSeconds(text);
             if (parsed != null && (best == null || parsed < best)) {
                 best = parsed;
             }
@@ -692,17 +693,39 @@ public class ExampleMod implements ClientModInitializer {
 
     private static void debugNearbyTimers(Minecraft client, BlockPos anchor) {
         if (client.level == null || client.player == null) return;
-        AABB box = new AABB(anchor).inflate(3.5, 4.5, 3.5);
-        List<Entity> entities = client.level.getEntitiesOfClass(Entity.class, box,
-                e -> e instanceof ArmorStand || e.hasCustomName());
+        AABB box = new AABB(anchor).inflate(8.0, 8.0, 8.0);
+        List<Entity> entities = client.level.getEntitiesOfClass(Entity.class, box);
         if (entities.isEmpty()) {
-            logChat(client, "Стойки/имена рядом не найдены");
+            logChat(client, "Сущности рядом не найдены");
             return;
         }
+        int shown = 0;
         for (Entity e : entities) {
-            String name = e.getCustomName() != null ? e.getCustomName().getString() : "<no name>";
-            logChat(client, e.getType().toShortString() + ": " + name);
+            if (e == client.player) continue;
+            String text = extractEntityText(e);
+            logChat(client, e.getType().toShortString()
+                    + " @" + e.blockPosition().toShortString()
+                    + (text != null && !text.isBlank() ? " -> " + text : ""));
+            if (++shown >= 12) break;
         }
+    }
+
+    private static String extractEntityText(Entity e) {
+        if (e.getCustomName() != null) {
+            return e.getCustomName().getString();
+        }
+        String className = e.getClass().getName();
+        if (className.contains("TextDisplay")) {
+            try {
+                Method method = e.getClass().getMethod("getText");
+                Object val = method.invoke(e);
+                if (val instanceof Component comp) {
+                    return comp.getString();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 
     private static void lootQuick(Minecraft client, LocalPlayer player) {
