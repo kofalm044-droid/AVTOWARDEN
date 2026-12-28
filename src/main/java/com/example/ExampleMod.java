@@ -34,9 +34,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -45,6 +50,7 @@ public class ExampleMod implements ClientModInitializer {
     private enum State {
         IDLE,
         MOVE_TO_CHEST,
+        OPENING_CHEST,
         LOOTING,
         MOVE_TO_SAFE_ZONE,
         WAIT_PVP,
@@ -75,13 +81,18 @@ public class ExampleMod implements ClientModInitializer {
     private static int chestIndex;
     private static int pvpTicks;
     private static int lootCooldown;
+    private static int openWaitTicks;
     private static int stuckTicks;
-    private static int strafeDir = 1;
+    private static int pathRecalcCooldown;
     private static Vec3 lastPos = Vec3.ZERO;
 
     private static BlockPos safeZonePos = null;
+    private static BlockPos activeChestTarget = null;
+    private static BlockPos currentGoalStandPos = null;
     private static final List<BlockPos> chests = new ArrayList<>();
     private static final Set<BlockPos> lootedThisCycle = new HashSet<>();
+    private static final Set<BlockPos> unreachableThisCycle = new HashSet<>();
+    private static final List<BlockPos> currentPath = new ArrayList<>();
 
     @Override
     public void onInitializeClient() {
@@ -114,6 +125,7 @@ public class ExampleMod implements ClientModInitializer {
     private void onTick(Minecraft client) {
         if (pvpTicks > 0) pvpTicks--;
         if (lootCooldown > 0) lootCooldown--;
+        if (pathRecalcCooldown > 0) pathRecalcCooldown--;
 
         while (menuKey != null && menuKey.consumeClick()) {
             if (client.screen == null) {
@@ -130,7 +142,7 @@ public class ExampleMod implements ClientModInitializer {
             BlockPos pos = findNearestChestOrFallback(client, client.player.blockPosition());
             chests.add(pos);
             saveConfig();
-            toast(client, "Добавлен сундук: " + pos.toShortString());
+            logChat(client, "Добавлен сундук: " + pos.toShortString());
         }
 
         if (isJustPressed(scanTimerKey, 2)) {
@@ -141,7 +153,7 @@ public class ExampleMod implements ClientModInitializer {
         if (isJustPressed(safeZoneKey, 3)) {
             safeZonePos = client.player.blockPosition();
             saveConfig();
-            toast(client, "Safe Zone сохранена: " + safeZonePos.toShortString());
+            logChat(client, "Safe Zone сохранена: " + safeZonePos.toShortString());
         }
 
         if (isJustPressed(toggleKey, 0)) {
@@ -149,11 +161,14 @@ public class ExampleMod implements ClientModInitializer {
             if (!enabled) {
                 releaseBotMovement(client);
                 state = State.IDLE;
+                currentPath.clear();
+                activeChestTarget = null;
+                currentGoalStandPos = null;
             } else {
                 startNewCycle(client.player);
+                logChat(client, "WardenBot ON (цель: " + targetChestCount + " сундуков)");
             }
             saveConfig();
-            toast(client, "WardenBot: " + (enabled ? "ON" : "OFF"));
         }
 
         if (!enabled || client.gameMode == null || client.screen instanceof WardenScreen) {
@@ -167,8 +182,14 @@ public class ExampleMod implements ClientModInitializer {
     private static void startNewCycle(Player player) {
         lootedInCycle = 0;
         lootedThisCycle.clear();
+        unreachableThisCycle.clear();
+        currentPath.clear();
+        activeChestTarget = null;
+        currentGoalStandPos = null;
         pvpTicks = 0;
+        openWaitTicks = 0;
         stuckTicks = 0;
+        pathRecalcCooldown = 0;
         lastPos = player.position();
         state = State.MOVE_TO_CHEST;
     }
@@ -201,10 +222,10 @@ public class ExampleMod implements ClientModInitializer {
                 if (client.getConnection() != null) {
                     client.getConnection().sendCommand("home 1");
                 }
+                logChat(client, "30с прошло -> отправлено /home 1");
                 state = State.DONE;
                 enabled = false;
                 saveConfig();
-                toast(client, "30с прошло -> /home 1");
             }
             return;
         }
@@ -215,20 +236,58 @@ public class ExampleMod implements ClientModInitializer {
             }
             Vec3 target = Vec3.atCenterOf(safeZonePos);
             if (player.distanceToSqr(target) > 2.5 * 2.5) {
-                moveToward(client, player, target, 2.5);
+                followPathToward(client, player, safeZonePos, 2.5, false);
                 return;
             }
             releaseBotMovement(client);
             pvpTicks = 30 * 20;
             state = State.WAIT_PVP;
-            toast(client, "В Safe Zone, ждём 30с до /home 1");
+            logChat(client, "В Safe Zone, ждём 30с до /home 1");
+            return;
+        }
+
+        if (state == State.OPENING_CHEST && player instanceof LocalPlayer localPlayer) {
+            releaseBotMovement(client);
+            openWaitTicks++;
+            AbstractContainerMenu menu = localPlayer.containerMenu;
+            if (menu != null && menu != localPlayer.inventoryMenu) {
+                state = State.LOOTING;
+                lootQuick(client, localPlayer);
+                lootedThisCycle.add(activeChestTarget);
+                lootedInCycle++;
+                lootCooldown = 14;
+                openWaitTicks = 0;
+                activeChestTarget = null;
+                currentGoalStandPos = null;
+                currentPath.clear();
+                logChat(client, "Сундук открыт и залутан (" + lootedInCycle + "/" + targetChestCount + ")");
+
+                if (lootedInCycle >= targetChestCount) {
+                    state = State.MOVE_TO_SAFE_ZONE;
+                    logChat(client, "Цель достигнута -> идём в Safe Zone");
+                } else {
+                    state = State.MOVE_TO_CHEST;
+                }
+                return;
+            }
+
+            if (openWaitTicks > 25) {
+                if (activeChestTarget != null) {
+                    unreachableThisCycle.add(activeChestTarget);
+                    logChat(client, "Не удалось открыть сундук " + activeChestTarget.toShortString() + ", пропускаем");
+                }
+                activeChestTarget = null;
+                currentGoalStandPos = null;
+                openWaitTicks = 0;
+                state = State.MOVE_TO_CHEST;
+            }
             return;
         }
 
         if (lootedInCycle >= targetChestCount) {
             releaseBotMovement(client);
             state = State.MOVE_TO_SAFE_ZONE;
-            toast(client, "Залутано " + lootedInCycle + " сундуков -> уходим в Safe Zone");
+            logChat(client, "Залутано " + lootedInCycle + " сундуков -> идём в Safe Zone");
             return;
         }
 
@@ -236,39 +295,77 @@ public class ExampleMod implements ClientModInitializer {
         if (target == null) {
             releaseBotMovement(client);
             state = State.MOVE_TO_SAFE_ZONE;
-            toast(client, "Сундуки не найдены -> уходим в Safe Zone");
+            logChat(client, "Доступных сундуков нет -> идём в Safe Zone");
             return;
+        }
+
+        if (!target.equals(activeChestTarget)) {
+            activeChestTarget = target;
+            currentGoalStandPos = findStandPosNearChest(client, player, target);
+            currentPath.clear();
+            stuckTicks = 0;
+            pathRecalcCooldown = 0;
+            logChat(client, "Прокладываю путь к сундуку " + target.toShortString());
         }
 
         Vec3 center = Vec3.atCenterOf(target);
         double distSq = player.distanceToSqr(center);
+        boolean hasLine = hasClearReach(player, target);
 
-        if (distSq > 3.6 * 3.6) {
+        if (distSq > 4.2 * 4.2 || !hasLine) {
             state = State.MOVE_TO_CHEST;
-            moveToward(client, player, center, 3.6);
+            BlockPos standGoal = currentGoalStandPos != null ? currentGoalStandPos : target;
+            followPathToward(client, player, standGoal, 3.6, true);
+            if (stuckTicks > 55) {
+                unreachableThisCycle.add(target);
+                activeChestTarget = null;
+                currentGoalStandPos = null;
+                currentPath.clear();
+                stuckTicks = 0;
+                logChat(client, "Путь до сундука " + target.toShortString() + " не найден, ищу следующий");
+            }
             return;
         }
 
         releaseBotMovement(client);
-        state = State.LOOTING;
-
         if (lootCooldown <= 0 && player instanceof LocalPlayer localPlayer) {
             facePos(localPlayer, center);
+            localPlayer.swing(InteractionHand.MAIN_HAND);
             BlockHitResult hit = new BlockHitResult(center, Direction.UP, target, false);
             client.gameMode.useItemOn(localPlayer, InteractionHand.MAIN_HAND, hit);
-            lootQuick(client, localPlayer);
-            lootedThisCycle.add(target);
-            lootedInCycle++;
-            lootCooldown = 14;
-            chestIndex++;
-            toast(client, "Сундук " + lootedInCycle + "/" + targetChestCount + " залутан");
-
-            if (lootedInCycle >= targetChestCount) {
-                state = State.MOVE_TO_SAFE_ZONE;
-            } else {
-                state = State.MOVE_TO_CHEST;
-            }
+            state = State.OPENING_CHEST;
+            openWaitTicks = 0;
+            logChat(client, "Открываю сундук " + target.toShortString());
         }
+    }
+
+    private static BlockPos findStandPosNearChest(Minecraft client, Player player, BlockPos chest) {
+        if (client.level == null) return chest;
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        int[][] offsets = {
+                {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+                {1, 1}, {1, -1}, {-1, 1}, {-1, -1}
+        };
+        for (int dy = 0; dy >= -2; dy--) {
+            for (int[] o : offsets) {
+                BlockPos cand = chest.offset(o[0], dy, o[1]);
+                if (isWalkable(client, cand)) {
+                    double d = player.blockPosition().distSqr(cand);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        best = cand;
+                    }
+                }
+            }
+            if (best != null) return best;
+        }
+        return chest;
+    }
+
+    private static boolean hasClearReach(Player player, BlockPos target) {
+        double dy = (target.getY() + 0.5) - player.getEyeY();
+        return Math.abs(dy) <= 3.5;
     }
 
     private static BlockPos findNextChest(Minecraft client, Player player) {
@@ -279,7 +376,7 @@ public class ExampleMod implements ClientModInitializer {
 
             for (int i = 0; i < chests.size(); i++) {
                 BlockPos pos = chests.get(i);
-                if (lootedThisCycle.contains(pos)) continue;
+                if (lootedThisCycle.contains(pos) || unreachableThisCycle.contains(pos)) continue;
                 Integer sec = readStandTimerSeconds(client, pos);
                 double dist = player.distanceToSqr(Vec3.atCenterOf(pos));
                 if (sec != null) {
@@ -304,10 +401,10 @@ public class ExampleMod implements ClientModInitializer {
         BlockPos best = null;
         double bestDist = Double.MAX_VALUE;
         for (int dx = -24; dx <= 24; dx++) {
-            for (int dy = -4; dy <= 4; dy++) {
+            for (int dy = -8; dy <= 16; dy++) {
                 for (int dz = -24; dz <= 24; dz++) {
                     BlockPos p = origin.offset(dx, dy, dz);
-                    if (lootedThisCycle.contains(p)) continue;
+                    if (lootedThisCycle.contains(p) || unreachableThisCycle.contains(p)) continue;
                     BlockState st = client.level.getBlockState(p);
                     if (st.is(Blocks.CHEST) || st.is(Blocks.TRAPPED_CHEST) || st.is(Blocks.BARREL)) {
                         double d = player.distanceToSqr(Vec3.atCenterOf(p));
@@ -326,9 +423,9 @@ public class ExampleMod implements ClientModInitializer {
         if (client.level != null) {
             BlockPos best = null;
             double bestDist = Double.MAX_VALUE;
-            for (int dx = -4; dx <= 4; dx++) {
-                for (int dy = -2; dy <= 2; dy++) {
-                    for (int dz = -4; dz <= 4; dz++) {
+            for (int dx = -5; dx <= 5; dx++) {
+                for (int dy = -3; dy <= 8; dy++) {
+                    for (int dz = -5; dz <= 5; dz++) {
                         BlockPos p = origin.offset(dx, dy, dz);
                         BlockState st = client.level.getBlockState(p);
                         if (st.is(Blocks.CHEST) || st.is(Blocks.TRAPPED_CHEST) || st.is(Blocks.BARREL)) {
@@ -346,15 +443,31 @@ public class ExampleMod implements ClientModInitializer {
         return origin.below();
     }
 
-    private static void moveToward(Minecraft client, Player player, Vec3 target, double stopRadius) {
-        Vec3 diff = target.subtract(player.position());
+    private static void followPathToward(Minecraft client, Player player, BlockPos goal, double stopRadius, boolean checkChestReach) {
+        if (client.level == null) return;
+        BlockPos start = player.blockPosition();
+
+        if (currentPath.isEmpty() || pathRecalcCooldown <= 0) {
+            currentPath.clear();
+            currentPath.addAll(computeAStar(client, start, goal));
+            pathRecalcCooldown = 16;
+        }
+
+        while (!currentPath.isEmpty()) {
+            BlockPos node = currentPath.get(0);
+            Vec3 nodeCenter = Vec3.atCenterOf(node);
+            if (player.position().distanceTo(nodeCenter) < 1.15 && Math.abs(player.getY() - node.getY()) < 1.5) {
+                currentPath.remove(0);
+            } else {
+                break;
+            }
+        }
+
+        Vec3 targetVec = currentPath.isEmpty() ? Vec3.atCenterOf(goal) : Vec3.atCenterOf(currentPath.get(0));
+        Vec3 diff = targetVec.subtract(player.position());
         Vec3 horizDir = new Vec3(diff.x, 0, diff.z);
         if (horizDir.lengthSqr() > 1.0e-4) {
             Vec3 dir = horizDir.normalize();
-            if (stuckTicks > 14) {
-                Vec3 side = new Vec3(-dir.z * strafeDir, 0, dir.x * strafeDir).scale(0.65);
-                dir = dir.add(side).normalize();
-            }
             Vec3 aimPoint = player.getEyePosition(1.0F).add(dir.scale(3.0));
             facePos(player, aimPoint);
         }
@@ -365,27 +478,121 @@ public class ExampleMod implements ClientModInitializer {
             player.setSprinting(true);
         }
 
+        boolean needJump = (targetVec.y - player.getY() > 0.55) || player.onClimbable() || player.horizontalCollision;
+        if (client.options != null && client.options.keyJump != null) {
+            client.options.keyJump.setDown(needJump);
+        }
+
         if (player.position().distanceToSqr(lastPos) < 0.04) {
             stuckTicks++;
-            if (stuckTicks > 6 && player.onGround()) {
-                player.jumpFromGround();
-            }
-            if (stuckTicks == 24) {
-                strafeDir = -strafeDir;
-            }
-            if (stuckTicks > 65 && state == State.MOVE_TO_CHEST && !chests.isEmpty()) {
-                lootedThisCycle.add(chests.get(chestIndex % chests.size()));
-                chestIndex++;
-                stuckTicks = 0;
+            if (stuckTicks % 10 == 0) {
+                currentPath.clear();
+                pathRecalcCooldown = 0;
             }
         } else {
             stuckTicks = 0;
             lastPos = player.position();
         }
 
-        if (player.distanceToSqr(target) <= stopRadius * stopRadius) {
+        if (checkChestReach && activeChestTarget != null) {
+            double chestDistSq = player.distanceToSqr(Vec3.atCenterOf(activeChestTarget));
+            if (chestDistSq <= 4.2 * 4.2 && hasClearReach(player, activeChestTarget)) {
+                releaseBotMovement(client);
+                return;
+            }
+        }
+
+        if (player.distanceToSqr(Vec3.atCenterOf(goal)) <= stopRadius * stopRadius) {
             releaseBotMovement(client);
         }
+    }
+
+    private static List<BlockPos> computeAStar(Minecraft client, BlockPos start, BlockPos goal) {
+        if (client.level == null) return Collections.emptyList();
+        final int maxNodes = 650;
+        final int maxRangeXZ = 22;
+        final int maxRangeY = 14;
+
+        record Node(BlockPos pos, int g, int f) {}
+
+        PriorityQueue<Node> open = new PriorityQueue<>(Comparator.comparingInt(n -> n.f));
+        Map<BlockPos, Integer> gScore = new HashMap<>();
+        Map<BlockPos, BlockPos> cameFrom = new HashMap<>();
+        Set<BlockPos> closed = new HashSet<>();
+
+        open.add(new Node(start, 0, heuristic(start, goal)));
+        gScore.put(start, 0);
+
+        BlockPos bestFallback = start;
+        int bestH = heuristic(start, goal);
+        int expanded = 0;
+
+        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+
+        while (!open.isEmpty() && expanded++ < maxNodes) {
+            Node current = open.poll();
+            BlockPos cur = current.pos;
+            if (!closed.add(cur)) continue;
+
+            int h = heuristic(cur, goal);
+            if (h < bestH) {
+                bestH = h;
+                bestFallback = cur;
+            }
+
+            if (cur.distSqr(goal) <= 3) {
+                return reconstruct(cameFrom, cur);
+            }
+
+            for (int[] d : dirs) {
+                for (int dy = -2; dy <= 2; dy++) {
+                    BlockPos next = cur.offset(d[0], dy, d[1]);
+                    if (Math.abs(next.getX() - start.getX()) > maxRangeXZ
+                            || Math.abs(next.getZ() - start.getZ()) > maxRangeXZ
+                            || Math.abs(next.getY() - start.getY()) > maxRangeY) {
+                        continue;
+                    }
+                    if (closed.contains(next) || !isWalkable(client, next)) continue;
+
+                    int stepCost = 10 + (dy != 0 ? 4 : 0);
+                    int tentativeG = gScore.getOrDefault(cur, Integer.MAX_VALUE) + stepCost;
+                    if (tentativeG < gScore.getOrDefault(next, Integer.MAX_VALUE)) {
+                        cameFrom.put(next, cur);
+                        gScore.put(next, tentativeG);
+                        open.add(new Node(next, tentativeG, tentativeG + heuristic(next, goal)));
+                    }
+                }
+            }
+        }
+
+        return bestFallback.equals(start) ? Collections.emptyList() : reconstruct(cameFrom, bestFallback);
+    }
+
+    private static boolean isWalkable(Minecraft client, BlockPos feet) {
+        BlockState below = client.level.getBlockState(feet.below());
+        BlockState at = client.level.getBlockState(feet);
+        BlockState head = client.level.getBlockState(feet.above());
+
+        if (at.is(Blocks.LAVA) || head.is(Blocks.LAVA) || below.is(Blocks.LAVA)) return false;
+        boolean passable = !at.blocksMotion() && !head.blocksMotion();
+        boolean supported = below.blocksMotion() || at.is(Blocks.LADDER) || at.is(Blocks.VINE) || at.is(Blocks.SCAFFOLDING);
+        return passable && supported;
+    }
+
+    private static int heuristic(BlockPos a, BlockPos b) {
+        return (Math.abs(a.getX() - b.getX()) + Math.abs(a.getZ() - b.getZ())) * 10
+                + Math.abs(a.getY() - b.getY()) * 14;
+    }
+
+    private static List<BlockPos> reconstruct(Map<BlockPos, BlockPos> cameFrom, BlockPos end) {
+        List<BlockPos> path = new ArrayList<>();
+        BlockPos cur = end;
+        while (cameFrom.containsKey(cur)) {
+            path.add(cur);
+            cur = cameFrom.get(cur);
+        }
+        Collections.reverse(path);
+        return path;
     }
 
     private static boolean canSprint(Player player) {
@@ -436,13 +643,12 @@ public class ExampleMod implements ClientModInitializer {
         List<Entity> entities = client.level.getEntitiesOfClass(Entity.class, box,
                 e -> e instanceof ArmorStand || e.hasCustomName());
         if (entities.isEmpty()) {
-            client.player.displayClientMessage(Component.literal("[WardenBot] Стойки/имена рядом не найдены"), false);
+            logChat(client, "Стойки/имена рядом не найдены");
             return;
         }
         for (Entity e : entities) {
             String name = e.getCustomName() != null ? e.getCustomName().getString() : "<no name>";
-            client.player.displayClientMessage(Component.literal(
-                    "[WardenBot] " + e.getType().toShortString() + ": " + name), false);
+            logChat(client, e.getType().toShortString() + ": " + name);
         }
     }
 
@@ -488,21 +694,18 @@ public class ExampleMod implements ClientModInitializer {
         if (!botControllingMovement) return;
         botControllingMovement = false;
         if (client != null && client.options != null) {
-            if (client.options.keyUp != null) {
-                client.options.keyUp.setDown(false);
-            }
-            if (client.options.keySprint != null) {
-                client.options.keySprint.setDown(false);
-            }
+            if (client.options.keyUp != null) client.options.keyUp.setDown(false);
+            if (client.options.keySprint != null) client.options.keySprint.setDown(false);
+            if (client.options.keyJump != null) client.options.keyJump.setDown(false);
         }
         if (client != null && client.player != null && client.player.isSprinting()) {
             client.player.setSprinting(false);
         }
     }
 
-    private static void toast(Minecraft client, String msg) {
+    private static void logChat(Minecraft client, String msg) {
         if (client.player != null) {
-            client.player.displayClientMessage(Component.literal("[WardenBot] " + msg), true);
+            client.player.displayClientMessage(Component.literal("[WardenBot] " + msg), false);
         }
     }
 
@@ -607,7 +810,7 @@ public class ExampleMod implements ClientModInitializer {
                         if (mc.player != null) {
                             safeZonePos = mc.player.blockPosition();
                             saveConfig();
-                            toast(mc, "Safe Zone: " + safeZonePos.toShortString());
+                            logChat(mc, "Safe Zone: " + safeZonePos.toShortString());
                         }
                     }).bounds(left, top + 52, w, 20).build());
 
