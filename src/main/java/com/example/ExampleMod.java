@@ -1,4 +1,4 @@
-package com.wardenbot;
+package com.example;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
@@ -37,7 +37,7 @@ import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-public class WardenBotMod implements ClientModInitializer {
+public class ExampleMod implements ClientModInitializer {
     private enum State {
         IDLE,
         MOVE_TO_CHEST,
