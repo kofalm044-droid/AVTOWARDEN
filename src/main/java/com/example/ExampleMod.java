@@ -49,6 +49,8 @@ public class ExampleMod implements ClientModInitializer {
     private static final Pattern TIMER_MMSS = Pattern.compile("\\b(\\d{1,2}):(\\d{2})\\b");
     private static final Pattern TIMER_SEC = Pattern.compile("\\b(\\d{1,3})\\s*(?:с|сек|s|sec)\\b", Pattern.CASE_INSENSITIVE);
 
+    private static boolean initialized;
+
     private static KeyMapping toggleKey;
     private static KeyMapping addChestKey;
     private static KeyMapping menuKey;
@@ -70,6 +72,11 @@ public class ExampleMod implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        if (initialized) {
+            return;
+        }
+        initialized = true;
+
         loadConfig();
 
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
