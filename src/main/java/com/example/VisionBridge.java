@@ -2,13 +2,15 @@ package com.example;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Options;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.lang.reflect.Field;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
@@ -25,8 +27,8 @@ public final class VisionBridge {
     private VisionBridge() {
     }
 
-    public static void tick(MinecraftClient client) {
-        if (client == null || client.player == null || client.world == null) {
+    public static void tick(Minecraft client) {
+        if (client == null || client.player == null || client.level == null) {
             close();
             return;
         }
@@ -45,7 +47,7 @@ public final class VisionBridge {
             msg.addProperty("x", client.player.getX());
             msg.addProperty("y", client.player.getY());
             msg.addProperty("z", client.player.getZ());
-            msg.addProperty("yaw", client.player.getYaw());
+            msg.addProperty("yaw", client.player.getYRot());
 
             PrintWriter w = out;
             if (w != null) {
@@ -117,23 +119,32 @@ public final class VisionBridge {
     }
 
     private static void handleCommand(String kind) {
-        MinecraftClient mc = MinecraftClient.getInstance();
+        Minecraft mc = Minecraft.getInstance();
         if ("jump".equals(kind)) {
             mc.execute(() -> {
-                if (mc.player != null && mc.player.isOnGround()) {
-                    mc.player.jump();
+                if (mc.player != null && mc.player.onGround()) {
+                    mc.player.jumpFromGround();
                 }
             });
         } else if ("stop".equals(kind)) {
-            mc.execute(() -> {
-                if (mc.options != null) {
-                    mc.options.forwardKey.setPressed(false);
-                    mc.options.backKey.setPressed(false);
-                    mc.options.leftKey.setPressed(false);
-                    mc.options.rightKey.setPressed(false);
-                    mc.options.jumpKey.setPressed(false);
+            mc.execute(() -> releaseMovementKeys(mc.options));
+        }
+    }
+
+    private static void releaseMovementKeys(Options options) {
+        if (options == null) {
+            return;
+        }
+        String[] fieldNames = {"keyUp", "keyDown", "keyLeft", "keyRight", "keyJump"};
+        for (String name : fieldNames) {
+            try {
+                Field f = Options.class.getField(name);
+                Object keyMapping = f.get(options);
+                if (keyMapping != null) {
+                    keyMapping.getClass().getMethod("setDown", boolean.class).invoke(keyMapping, false);
                 }
-            });
+            } catch (Exception ignored) {
+            }
         }
     }
 
