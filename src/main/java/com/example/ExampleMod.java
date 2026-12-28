@@ -57,6 +57,7 @@ public class ExampleMod implements ClientModInitializer {
     private static KeyMapping scanTimerKey;
 
     private static boolean enabled;
+    private static boolean botControllingMovement;
     private static boolean wasToggleDown;
     private static boolean wasAddChestDown;
     private static boolean wasScanDown;
@@ -106,7 +107,7 @@ public class ExampleMod implements ClientModInitializer {
         }
 
         if (client.player == null || client.level == null) {
-            stopMovement(client);
+            releaseBotMovement(client);
             return;
         }
 
@@ -125,7 +126,7 @@ public class ExampleMod implements ClientModInitializer {
         if (isJustPressed(toggleKey, 0)) {
             enabled = !enabled;
             if (!enabled) {
-                stopMovement(client);
+                releaseBotMovement(client);
                 state = State.IDLE;
             } else {
                 state = State.IDLE;
@@ -137,7 +138,7 @@ public class ExampleMod implements ClientModInitializer {
         }
 
         if (!enabled || client.gameMode == null || client.screen instanceof WardenScreen) {
-            stopMovement(client);
+            releaseBotMovement(client);
             return;
         }
 
@@ -164,7 +165,7 @@ public class ExampleMod implements ClientModInitializer {
 
     private static void tickBot(Minecraft client, Player player) {
         if (state == State.WAIT_PVP) {
-            stopMovement(client);
+            releaseBotMovement(client);
             if (pvpTicks <= 0) {
                 if (client.getConnection() != null) {
                     client.getConnection().sendCommand("home 1");
@@ -178,7 +179,7 @@ public class ExampleMod implements ClientModInitializer {
         }
 
         if (chests.isEmpty()) {
-            stopMovement(client);
+            releaseBotMovement(client);
             return;
         }
 
@@ -195,7 +196,7 @@ public class ExampleMod implements ClientModInitializer {
             state = State.MOVE_TO_CHEST;
             facePos(player, center);
             boolean canSprint = canSprint(player);
-            setMovement(client, true, canSprint);
+            setBotMovement(client, true, canSprint);
             if (canSprint) {
                 player.setSprinting(true);
             }
@@ -216,7 +217,7 @@ public class ExampleMod implements ClientModInitializer {
             return;
         }
 
-        stopMovement(client);
+        releaseBotMovement(client);
         state = State.LOOTING;
 
         if (lootCooldown <= 0 && player instanceof LocalPlayer localPlayer) {
@@ -340,8 +341,9 @@ public class ExampleMod implements ClientModInitializer {
         player.setXRot(pitch);
     }
 
-    private static void setMovement(Minecraft client, boolean forward, boolean sprint) {
+    private static void setBotMovement(Minecraft client, boolean forward, boolean sprint) {
         if (client.options == null) return;
+        botControllingMovement = true;
         if (client.options.keyUp != null) {
             client.options.keyUp.setDown(forward);
         }
@@ -350,8 +352,17 @@ public class ExampleMod implements ClientModInitializer {
         }
     }
 
-    private static void stopMovement(Minecraft client) {
-        setMovement(client, false, false);
+    private static void releaseBotMovement(Minecraft client) {
+        if (!botControllingMovement) return;
+        botControllingMovement = false;
+        if (client != null && client.options != null) {
+            if (client.options.keyUp != null) {
+                client.options.keyUp.setDown(false);
+            }
+            if (client.options.keySprint != null) {
+                client.options.keySprint.setDown(false);
+            }
+        }
         if (client != null && client.player != null && client.player.isSprinting()) {
             client.player.setSprinting(false);
         }
