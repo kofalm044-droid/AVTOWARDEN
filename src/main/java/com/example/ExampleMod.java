@@ -86,6 +86,8 @@ public class ExampleMod implements ClientModInitializer {
     private static int lootCooldown;
     private static int openWaitTicks;
     private static int stuckTicks;
+    private static int unstuckTicks;
+    private static int strafeSide = 1;
     private static int progressTicks;
     private static double bestDistToTargetSq = Double.MAX_VALUE;
     private static int pathRecalcCooldown;
@@ -187,6 +189,7 @@ public class ExampleMod implements ClientModInitializer {
         activeChestTarget = null;
         currentGoalStandPos = null;
         stuckTicks = 0;
+        unstuckTicks = 0;
         progressTicks = 0;
         bestDistToTargetSq = Double.MAX_VALUE;
         pathRecalcCooldown = 0;
@@ -297,7 +300,6 @@ public class ExampleMod implements ClientModInitializer {
             return;
         }
 
-        // Фиксируем текущую цель, пока она не залутана или не признана недоступной
         BlockPos target = activeChestTarget;
         if (target == null || lootedThisCycle.contains(target) || unreachableThisCycle.contains(target)) {
             target = findNextChest(client, player);
@@ -330,9 +332,9 @@ public class ExampleMod implements ClientModInitializer {
                 progressTicks++;
             }
 
-            if (progressTicks > 70 || stuckTicks > 45) {
+            if (progressTicks > 180) {
                 unreachableThisCycle.add(target);
-                logChat(client, "Не могу подойти к " + target.toShortString() + " (прогресса нет), пропускаю");
+                logChat(client, "Не могу подойти к " + target.toShortString() + ", пропускаю");
                 resetTargetState();
             }
             return;
@@ -458,16 +460,34 @@ public class ExampleMod implements ClientModInitializer {
         if (client.level == null) return;
         BlockPos start = player.blockPosition();
 
+        if (unstuckTicks > 0) {
+            unstuckTicks--;
+            setBotMovement(client, false, false);
+            if (client.options != null) {
+                if (client.options.keyDown != null) client.options.keyDown.setDown(true);
+                if (client.options.keyLeft != null) client.options.keyLeft.setDown(strafeSide < 0);
+                if (client.options.keyRight != null) client.options.keyRight.setDown(strafeSide > 0);
+                if (client.options.keyJump != null) client.options.keyJump.setDown(player.onGround());
+            }
+            return;
+        }
+
+        if (client.options != null) {
+            if (client.options.keyDown != null) client.options.keyDown.setDown(false);
+            if (client.options.keyLeft != null) client.options.keyLeft.setDown(false);
+            if (client.options.keyRight != null) client.options.keyRight.setDown(false);
+        }
+
         if (currentPath.isEmpty() || pathRecalcCooldown <= 0) {
             currentPath.clear();
             currentPath.addAll(computeAStar(client, start, goal));
-            pathRecalcCooldown = 24;
+            pathRecalcCooldown = 30;
         }
 
         while (!currentPath.isEmpty()) {
             BlockPos node = currentPath.get(0);
             Vec3 nodeCenter = Vec3.atCenterOf(node);
-            if (player.position().distanceTo(nodeCenter) < 1.45 && Math.abs(player.getY() - node.getY()) < 1.6) {
+            if (player.position().distanceTo(nodeCenter) < 1.5 && Math.abs(player.getY() - node.getY()) < 1.6) {
                 currentPath.remove(0);
             } else {
                 break;
@@ -480,14 +500,11 @@ public class ExampleMod implements ClientModInitializer {
         if (horizDir.lengthSqr() > 1.0e-4) {
             Vec3 dir = horizDir.normalize();
             Vec3 aimPoint = player.getEyePosition(1.0F).add(dir.scale(3.0));
-            facePosSmooth(player, aimPoint, 26.0F);
+            facePosSmooth(player, aimPoint, 24.0F);
         }
 
         boolean canSprint = canSprint(player);
         setBotMovement(client, true, canSprint);
-        if (canSprint) {
-            player.setSprinting(true);
-        }
 
         boolean needJump = (targetVec.y - player.getY() > 0.55) || player.onClimbable() || player.horizontalCollision;
         if (client.options != null && client.options.keyJump != null) {
@@ -496,9 +513,12 @@ public class ExampleMod implements ClientModInitializer {
 
         if (player.position().distanceToSqr(lastPos) < 0.04) {
             stuckTicks++;
-            if (stuckTicks % 14 == 0) {
+            if (stuckTicks >= 18) {
+                unstuckTicks = 8;
+                strafeSide = -strafeSide;
                 currentPath.clear();
                 pathRecalcCooldown = 0;
+                stuckTicks = 0;
             }
         } else {
             stuckTicks = 0;
@@ -520,9 +540,9 @@ public class ExampleMod implements ClientModInitializer {
 
     private static List<BlockPos> computeAStar(Minecraft client, BlockPos start, BlockPos goal) {
         if (client.level == null) return Collections.emptyList();
-        final int maxNodes = 700;
-        final int maxRangeXZ = 24;
-        final int maxRangeY = 14;
+        final int maxNodes = 350;
+        final int maxRangeXZ = 20;
+        final int maxRangeY = 12;
 
         record Node(BlockPos pos, int g, int f) {}
 
@@ -743,6 +763,9 @@ public class ExampleMod implements ClientModInitializer {
         botControllingMovement = false;
         if (client != null && client.options != null) {
             if (client.options.keyUp != null) client.options.keyUp.setDown(false);
+            if (client.options.keyDown != null) client.options.keyDown.setDown(false);
+            if (client.options.keyLeft != null) client.options.keyLeft.setDown(false);
+            if (client.options.keyRight != null) client.options.keyRight.setDown(false);
             if (client.options.keySprint != null) client.options.keySprint.setDown(false);
             if (client.options.keyJump != null) client.options.keyJump.setDown(false);
         }
